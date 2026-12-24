@@ -368,6 +368,9 @@ fun HipatiaAppRoot(
                 onDisconnectZLibrary = {
                     sessionViewModel.disconnectZLibrary(preferencesManager)
                 },
+                onRefreshZLibraryQuota = {
+                    sessionViewModel.refreshZLibraryQuota(preferencesManager)
+                },
                 onRefreshMirrors = sessionViewModel::refreshSlumMirrors,
                 onMirrorAutoModeChange = sessionViewModel::setMirrorAutoMode,
                 onToggleMirrorEnabled = sessionViewModel::setMirrorEnabled,
@@ -486,6 +489,7 @@ fun HipatiaAppShell(
     onConnectZLibraryBrowser: () -> Unit = {},
     onZLibrarySessionCaptured: (userId: String, userKey: String) -> Unit = { _, _ -> },
     onDisconnectZLibrary: () -> Unit = {},
+    onRefreshZLibraryQuota: () -> Unit = {},
     onRefreshMirrors: () -> Unit = {},
     onMirrorAutoModeChange: (Boolean) -> Unit = {},
     onToggleMirrorEnabled: (MirrorService, String, Boolean) -> Unit = { _, _, _ -> },
@@ -705,6 +709,9 @@ fun HipatiaAppShell(
                                     artifacts.availableFormats,
                                     artifacts.realPageCount
                                 )
+                                if (artifacts.usedZLibrary) {
+                                    onRefreshZLibraryQuota()
+                                }
                                 val resolvedPages = if (artifacts.realPageCount > 0) artifacts.realPageCount else book.pages
                                 val enrichedBook = book.copy(
                                     isDownloaded = true,

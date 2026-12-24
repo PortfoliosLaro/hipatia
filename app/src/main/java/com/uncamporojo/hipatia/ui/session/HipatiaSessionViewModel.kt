@@ -1397,6 +1397,34 @@ class HipatiaSessionViewModel(
         }
     }
 
+    /**
+     * Actualiza la cuota diaria de Z-Library desde `/eapi/user/profile` tras una descarga exitosa.
+     */
+    fun refreshZLibraryQuota(preferencesManager: HipatiaPreferencesManager) {
+        val currentSession = activeZLibSession ?: return
+        viewModelScope.launch {
+            val refreshed = withContext(Dispatchers.IO) {
+                ZLibraryEapiClient.fetchProfile(currentSession).getOrNull()
+            } ?: return@launch
+            val downloadsInfo = formatZLibDownloadsInfo(refreshed).orEmpty()
+            withContext(Dispatchers.IO) {
+                preferencesManager.saveZLibrarySession(
+                    userId = refreshed.userId,
+                    userKey = refreshed.userKey,
+                    email = refreshed.email,
+                    downloadsInfo = downloadsInfo
+                )
+            }
+            activeZLibSession = refreshed
+            _uiState.update {
+                it.copy(
+                    zLibEmail = refreshed.email.ifBlank { it.zLibEmail },
+                    zLibDownloadsInfo = downloadsInfo.ifBlank { it.zLibDownloadsInfo }
+                )
+            }
+        }
+    }
+
     private fun formatZLibDownloadsInfo(session: ZLibrarySession): String? {
         return if (session.downloadsLimit > 0) {
             "Descargas hoy: ${session.downloadsToday} / ${session.downloadsLimit}"

@@ -54,7 +54,8 @@ data class DownloadedBookArtifacts(
     val parsedChapters: List<BookChapterContent>,
     val availableFormats: List<String>,
     val realPageCount: Int,
-    val checksumVerified: Boolean = true
+    val checksumVerified: Boolean = true,
+    val usedZLibrary: Boolean = false
 )
 
 /**
@@ -63,8 +64,25 @@ data class DownloadedBookArtifacts(
 private data class BinaryDownloadCandidate(
     val url: String,
     val headers: Map<String, String> = emptyMap(),
-    val expectedMd5: String? = null
+    val expectedMd5: String? = null,
+    val isZLibrary: Boolean = false
 )
+
+private data class BinaryDownloadOutcome(
+    val downloaded: Boolean,
+    val checksumVerified: Boolean,
+    val usedZLibrary: Boolean = false
+)
+
+internal enum class DownloadSourceStep {
+    DIRECT_BINARY,
+    INTERNET_ARCHIVE_EXPLICIT,
+    ZLIBRARY_EAPI,
+    ZLIBRARY_WEB,
+    LIBGEN,
+    OTHER_WEB_PROVIDERS,
+    INTERNET_ARCHIVE_FALLBACK
+}
 
 /**
  * Enlaces directos a los ficheros binarios reales resueltos desde fuentes directas,
@@ -82,10 +100,13 @@ private data class ResolvedBinaryLinks(
  * Gestor de descarga real y almacenamiento privado (`filesDir/books/`) + estado del lector digital.
  *
  * Resuelve enlaces frescos justo al pulsar Descargar en el siguiente orden:
- * 1. Binario directo / Gutenberg / Internet Archive (`archive.org/metadata/<id>`).
- * 2. Z-Library eAPI (`zlibrary://book/{id}/{hash}` o búsqueda segura si `zLibSession != null`).
- * 3. LibGen (`ads.php?md5=...` rotando entre todos los espejos activos de [SlumCatalogueManager]).
- * 4. Anna's Archive / WeLib / Z-Library web (usando [ChallengeHtmlCache] o lanzando [WebVerificationRequiredException]).
+ * 1. Binario directo en `mirrorUrls` (`.epub` / `.pdf` / `_djvu.txt`).
+ * 2. Internet Archive explícito (`archive.org/metadata/<id>` o `id` `ia_*` de esa ficha).
+ * 3. Z-Library eAPI (`zlibrary://book/{id}/{hash}` o búsqueda segura si `zLibSession != null`).
+ * 4. Z-Library web (si la ficha proviene de Z-Library web).
+ * 5. LibGen (`ads.php?md5=...` rotando entre todos los espejos activos de [SlumCatalogueManager]).
+ * 6. Anna's Archive / WeLib (usando [ChallengeHtmlCache] o lanzando [WebVerificationRequiredException]).
+ * 7. Fallback por título/autor en Internet Archive solo si ninguna fuente anterior devolvió candidatos.
  *
  * Nunca genera libros falsos ni capítulos sintéticos cuando la descarga falla.
  */
@@ -104,6 +125,55 @@ class LocalBookStorageManager(context: Context) {
             "annas-archive.gs",
             "1lib.domains"
         )
+
+        /**
+         * Determina el orden de resolución de fuentes binarias respetando estrictamente la fuente
+         * original de la ficha mostrada antes de pasar a fallbacks (evitando que distintas ediciones
+         * descarguen siempre el mismo archivo), y dejando la búsqueda por título en Internet Archive
+         * únicamente como último recurso.
+         */
+        internal fun buildDownloadSourceOrder(
+            book: BookUiModel,
+            hasZLibSession: Boolean
+        ): List<DownloadSourceStep> = buildList {
+            val hasExplicitArchiveMetadata = book.mirrorUrls.any {
+                it.startsWith("https://archive.org/metadata/", ignoreCase = true)
+            } || (book.id.startsWith("ia_") && !book.id.removePrefix("ia_").contains("_"))
+            val isZlibEapiBook = book.id.startsWith("zlib-") ||
+                book.mirrorUrls.any { ZLibraryEapiClient.parseBookUri(it) != null }
+            val isZlibWebBook = book.id.startsWith("zlib_web_") ||
+                book.mirrorUrls.any {
+                    it.contains("/book/", ignoreCase = true) || it.contains("/dl/", ignoreCase = true)
+                }
+            val isLibgenBook = book.id.startsWith("lg_") ||
+                book.sourceLabel.equals("LibGen", ignoreCase = true) ||
+                book.mirrorUrls.any { it.contains("/ads.php?md5=", ignoreCase = true) }
+            val isOtherWebBook = book.id.startsWith("wl_") ||
+                book.id.startsWith("aa_") ||
+                book.sourceLabel.equals("WeLib", ignoreCase = true) ||
+                book.sourceLabel.equals("Anna's Archive", ignoreCase = true) ||
+                book.mirrorUrls.any {
+                    it.contains("welib", ignoreCase = true) ||
+                        it.contains("annas", ignoreCase = true) ||
+                        it.contains("/md5/", ignoreCase = true)
+                }
+
+            add(DownloadSourceStep.DIRECT_BINARY)
+
+            when {
+                hasExplicitArchiveMetadata -> add(DownloadSourceStep.INTERNET_ARCHIVE_EXPLICIT)
+                isZlibEapiBook -> if (hasZLibSession) add(DownloadSourceStep.ZLIBRARY_EAPI)
+                isZlibWebBook -> add(DownloadSourceStep.ZLIBRARY_WEB)
+                isLibgenBook -> add(DownloadSourceStep.LIBGEN)
+                isOtherWebBook -> add(DownloadSourceStep.OTHER_WEB_PROVIDERS)
+            }
+
+            if (hasZLibSession) add(DownloadSourceStep.ZLIBRARY_EAPI)
+            if (isZlibWebBook) add(DownloadSourceStep.ZLIBRARY_WEB)
+            add(DownloadSourceStep.LIBGEN)
+            if (!isZlibWebBook) add(DownloadSourceStep.OTHER_WEB_PROVIDERS)
+            if (!hasExplicitArchiveMetadata) add(DownloadSourceStep.INTERNET_ARCHIVE_FALLBACK)
+        }.distinct()
         private val PDF_BT_ET_BLOCK_REGEX = Regex("""BT\b(.*?)\bET""", setOf(RegexOption.DOT_MATCHES_ALL))
         private val PDF_TEXT_OP_REGEX = Regex("""\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj|\[([^]]{4,2000})]\s*TJ""")
         private val PDF_LITERAL_IN_ARRAY_REGEX = Regex("""\(([^()\\]*(?:\\.[^()\\]*)*)\)""")
@@ -891,6 +961,7 @@ class LocalBookStorageManager(context: Context) {
             }
 
             var checksumVerified = true
+            var usedZLibrary = false
             val orderedEpubCandidates = reorderDownloadCandidates(resolvedLinks.epubCandidates)
             val orderedPdfCandidates = reorderDownloadCandidates(resolvedLinks.pdfCandidates)
 
@@ -900,8 +971,9 @@ class LocalBookStorageManager(context: Context) {
                     targetFile = epubFile,
                     expectedFormat = "EPUB"
                 )
-                downloadedRealEpub = downloadResult.first
-                checksumVerified = downloadResult.second
+                downloadedRealEpub = downloadResult.downloaded
+                checksumVerified = downloadResult.checksumVerified
+                if (downloadResult.downloaded && downloadResult.usedZLibrary) usedZLibrary = true
                 if (downloadedRealEpub && isPdfFile(epubFile)) {
                     if (pdfFile.exists()) pdfFile.delete()
                     if (epubFile.renameTo(pdfFile)) {
@@ -917,8 +989,11 @@ class LocalBookStorageManager(context: Context) {
                     targetFile = pdfFile,
                     expectedFormat = "PDF"
                 )
-                downloadedRealPdf = downloadResult.first
-                if (downloadResult.first) checksumVerified = checksumVerified && downloadResult.second
+                downloadedRealPdf = downloadResult.downloaded
+                if (downloadResult.downloaded) {
+                    checksumVerified = checksumVerified && downloadResult.checksumVerified
+                    if (downloadResult.usedZLibrary) usedZLibrary = true
+                }
             }
 
             var fullTextChapters: List<BookChapterContent> = emptyList()
@@ -1033,7 +1108,8 @@ class LocalBookStorageManager(context: Context) {
                 parsedChapters = parsedChapters,
                 availableFormats = realFormats.distinct(),
                 realPageCount = resolvedRealPageCount,
-                checksumVerified = checksumVerified
+                checksumVerified = checksumVerified,
+                usedZLibrary = usedZLibrary
             )
         }
     }
@@ -1083,67 +1159,70 @@ class LocalBookStorageManager(context: Context) {
         val realMd5 = LibrarySanitizer.normalizeMd5(book.md5Hash)
             ?.takeIf { !it.endsWith("0000") && !it.endsWith("aaaa") }
 
-        // 1. Binario directo (.epub / .pdf / _djvu.txt / Gutenberg)
-        for (url in book.mirrorUrls) {
-            if (!LibrarySanitizer.isSafeHttpsUrl(url)) continue
-            val cleanPath = url.substringBefore('?').lowercase(Locale.ROOT)
-            val isDirectEpub = (cleanPath.endsWith(".epub") ||
-                cleanPath.endsWith(".epub3.images") ||
-                cleanPath.endsWith(".epub.images") ||
-                cleanPath.endsWith(".epub.noimages")) &&
-                !cleanPath.endsWith("_lcp.epub")
-            when {
-                isDirectEpub -> epubCandidates.add(BinaryDownloadCandidate(url, expectedMd5 = realMd5))
-                cleanPath.endsWith(".pdf") -> pdfCandidates.add(BinaryDownloadCandidate(url, expectedMd5 = realMd5))
-                cleanPath.endsWith("_djvu.txt") -> fullTextUrls.add(url)
+        val sourceOrder = buildDownloadSourceOrder(book = book, hasZLibSession = zLibSession != null)
+
+        for (step in sourceOrder) {
+            if (step != DownloadSourceStep.DIRECT_BINARY && (epubCandidates.isNotEmpty() || pdfCandidates.isNotEmpty())) {
+                break
             }
-        }
-
-        // 1b. Internet Archive
-        if (epubCandidates.isEmpty() && pdfCandidates.isEmpty()) {
-            val archiveMetadataUrls = book.mirrorUrls
-                .filter { it.startsWith("https://archive.org/metadata/", ignoreCase = true) }
-                .toMutableList()
-            if (archiveMetadataUrls.isEmpty() && book.id.startsWith("ia_")) {
-                val rawId = book.id.removePrefix("ia_")
-                if (!rawId.contains("_")) archiveMetadataUrls.add("https://archive.org/metadata/$rawId")
+            when (step) {
+                DownloadSourceStep.DIRECT_BINARY -> {
+                    for (url in book.mirrorUrls) {
+                        if (!LibrarySanitizer.isSafeHttpsUrl(url)) continue
+                        val cleanPath = url.substringBefore('?').lowercase(Locale.ROOT)
+                        val isDirectEpub = (cleanPath.endsWith(".epub") ||
+                            cleanPath.endsWith(".epub3.images") ||
+                            cleanPath.endsWith(".epub.images") ||
+                            cleanPath.endsWith(".epub.noimages")) &&
+                            !cleanPath.endsWith("_lcp.epub")
+                        when {
+                            isDirectEpub -> epubCandidates.add(BinaryDownloadCandidate(url, expectedMd5 = realMd5))
+                            cleanPath.endsWith(".pdf") -> pdfCandidates.add(BinaryDownloadCandidate(url, expectedMd5 = realMd5))
+                            cleanPath.endsWith("_djvu.txt") -> fullTextUrls.add(url)
+                        }
+                    }
+                }
+                DownloadSourceStep.INTERNET_ARCHIVE_EXPLICIT -> {
+                    val archiveMetadataUrls = book.mirrorUrls
+                        .filter { it.startsWith("https://archive.org/metadata/", ignoreCase = true) }
+                        .toMutableList()
+                    if (archiveMetadataUrls.isEmpty() && book.id.startsWith("ia_")) {
+                        val rawId = book.id.removePrefix("ia_")
+                        if (!rawId.contains("_")) archiveMetadataUrls.add("https://archive.org/metadata/$rawId")
+                    }
+                    for (metaUrl in archiveMetadataUrls) {
+                        val parsed = fetchDirectNodesFromArchiveMetadata(metaUrl, book.title)
+                        epubCandidates.addAll(parsed.epubCandidates)
+                        pdfCandidates.addAll(parsed.pdfCandidates)
+                        fullTextUrls.addAll(parsed.fullTextUrls)
+                    }
+                }
+                DownloadSourceStep.ZLIBRARY_EAPI -> {
+                    if (zLibSession != null) {
+                        actionableRejection = resolveZLibraryEapiLinks(book, zLibSession, epubCandidates, pdfCandidates)
+                    }
+                }
+                DownloadSourceStep.ZLIBRARY_WEB,
+                DownloadSourceStep.OTHER_WEB_PROVIDERS -> {
+                    val webOutcome = resolveWebProvidersLinks(book, realMd5, epubCandidates, pdfCandidates)
+                    if (pendingVerification == null) pendingVerification = webOutcome.first
+                    if (actionableRejection == null) actionableRejection = webOutcome.second
+                }
+                DownloadSourceStep.LIBGEN -> {
+                    resolveLibgenLinks(book, realMd5, epubCandidates, pdfCandidates)
+                }
+                DownloadSourceStep.INTERNET_ARCHIVE_FALLBACK -> {
+                    if (pendingVerification == null) {
+                        val metaUrl = searchInternetArchiveMetadataUrlByTitle(book.title, book.author)
+                        if (metaUrl != null) {
+                            val parsed = fetchDirectNodesFromArchiveMetadata(metaUrl, book.title)
+                            epubCandidates.addAll(parsed.epubCandidates)
+                            pdfCandidates.addAll(parsed.pdfCandidates)
+                            fullTextUrls.addAll(parsed.fullTextUrls)
+                        }
+                    }
+                }
             }
-            if (archiveMetadataUrls.isEmpty()) {
-                searchInternetArchiveMetadataUrlByTitle(book.title, book.author)?.let(archiveMetadataUrls::add)
-            }
-            for (metaUrl in archiveMetadataUrls) {
-                val parsed = fetchDirectNodesFromArchiveMetadata(metaUrl, book.title)
-                epubCandidates.addAll(parsed.epubCandidates)
-                pdfCandidates.addAll(parsed.pdfCandidates)
-                fullTextUrls.addAll(parsed.fullTextUrls)
-            }
-        }
-
-        // 2. Z-Library eAPI (ideal para ediciones en español cuando hay sesión activa)
-        if (zLibSession != null && epubCandidates.isEmpty() && pdfCandidates.isEmpty()) {
-            actionableRejection = resolveZLibraryEapiLinks(book, zLibSession, epubCandidates, pdfCandidates)
-        }
-
-        // 2b. Si la obra ya proviene de Z-Library web, resolver sus propios enlaces /dl/ o /book/
-        // antes de buscar por título en LibGen (que podría devolver una edición en inglés).
-        val isZlibWebBook = book.id.startsWith("zlib_web_") ||
-            book.mirrorUrls.any { it.contains("/book/", ignoreCase = true) || it.contains("/dl/", ignoreCase = true) }
-        if (isZlibWebBook && epubCandidates.isEmpty() && pdfCandidates.isEmpty()) {
-            val webOutcome = resolveWebProvidersLinks(book, realMd5, epubCandidates, pdfCandidates)
-            pendingVerification = webOutcome.first
-            if (actionableRejection == null) actionableRejection = webOutcome.second
-        }
-
-        // 3. LibGen (rotando todos los espejos activos de SlumCatalogueManager)
-        if (epubCandidates.isEmpty() && pdfCandidates.isEmpty()) {
-            resolveLibgenLinks(book, realMd5, epubCandidates, pdfCandidates)
-        }
-
-        // 4. Anna's Archive / WeLib / Z-Lib web (directo / ChallengeHtmlCache / WebVerificationRequiredException)
-        if (!isZlibWebBook && epubCandidates.isEmpty() && pdfCandidates.isEmpty()) {
-            val webOutcome = resolveWebProvidersLinks(book, realMd5, epubCandidates, pdfCandidates)
-            pendingVerification = webOutcome.first
-            if (actionableRejection == null) actionableRejection = webOutcome.second
         }
 
         return ResolvedBinaryLinks(
@@ -1168,7 +1247,11 @@ class LocalBookStorageManager(context: Context) {
             if (!LibrarySanitizer.isSafeHttpsUrl(downloadUrl)) return
             val ext = extension?.trim()?.lowercase(Locale.ROOT).orEmpty()
             val cleanPath = downloadUrl.substringBefore('?').lowercase(Locale.ROOT)
-            val candidate = BinaryDownloadCandidate(url = downloadUrl, headers = authHeaders)
+            val candidate = BinaryDownloadCandidate(
+                url = downloadUrl,
+                headers = authHeaders,
+                isZLibrary = true
+            )
             if (ext == "pdf" || cleanPath.endsWith(".pdf")) pdfCandidates.add(candidate)
             else epubCandidates.add(candidate)
         }
@@ -1847,7 +1930,7 @@ class LocalBookStorageManager(context: Context) {
         candidates: List<BinaryDownloadCandidate>,
         targetFile: File,
         expectedFormat: String? = null
-    ): Pair<Boolean, Boolean> {
+    ): BinaryDownloadOutcome {
         for (attempt in 0 until 2) {
             var sawTransientError = false
             for (candidate in candidates) {
@@ -1905,7 +1988,11 @@ class LocalBookStorageManager(context: Context) {
                         else -> isPdfFile(targetFile) || isValidEpubArchive(targetFile)
                     }
                     if (structureValid && verifyFileMd5(targetFile, candidate.expectedMd5)) {
-                        return true to true
+                        return BinaryDownloadOutcome(
+                            downloaded = true,
+                            checksumVerified = true,
+                            usedZLibrary = candidate.isZLibrary
+                        )
                     }
                 }
                 if (targetFile.exists()) targetFile.delete()
@@ -1913,7 +2000,7 @@ class LocalBookStorageManager(context: Context) {
             if (!sawTransientError || attempt == 1) break
             runCatching { Thread.sleep(800L) }
         }
-        return false to false
+        return BinaryDownloadOutcome(downloaded = false, checksumVerified = false)
     }
 
     private fun downloadPlainTextFromCandidateUrls(urls: List<String>): String? {
